@@ -1,0 +1,133 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// The business the desk answers for.
+model Business {
+  id          Int    @id @default(autoincrement())
+  name        String
+  spokenName  String
+  greeting    String
+  phone       String @default("")
+  address     String @default("")
+  refPrefix   String @default("LK")
+  minNotice   Int    @default(60) // minutes
+  voiceNote   String @default("")
+}
+
+model Service {
+  id       Int     @id @default(autoincrement())
+  name     String
+  minutes  Int
+  price    Int
+  keywords String  @default("") // comma separated; "~" marks a symptom word
+  active   Boolean @default(true)
+  sort     Int     @default(0)
+}
+
+// Opening hours for one weekday (0 = Sunday).
+model OpeningHours {
+  weekday Int     @id
+  open    String  @default("09:00")
+  close   String  @default("17:00")
+  closed  Boolean @default(false)
+}
+
+// A page or a piece of text the desk answers questions from.
+model Source {
+  id        Int      @id @default(autoincrement())
+  title     String
+  url       String?
+  text      String
+  createdAt DateTime @default(now())
+  chunks    Chunk[]
+}
+
+model Chunk {
+  id       Int    @id @default(autoincrement())
+  sourceId Int
+  source   Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  heading  String
+  text     String
+}
+
+model Call {
+  id          Int        @id @default(autoincrement())
+  channel     String     @default("web") // web | phone
+  externalId  String?    @unique // the phone provider's call id
+  startedAt   DateTime   @default(now())
+  endedAt     DateTime?
+  outcome     String? // Booked | Rescheduled | Cancelled | Answered | Callback | Hung up
+  summary     String?
+  callerName  String?
+  callerPhone String?
+  afterHours  Boolean    @default(false)
+  state       String     @default("{}")
+  events      String     @default("[]") // what happened, in order (bookings, questions, call-backs)
+  turns       Turn[]
+  bookings    Booking[]
+  callbacks   Callback[]
+  messages    Message[]
+
+  @@index([startedAt])
+}
+
+model Turn {
+  id     Int      @id @default(autoincrement())
+  callId Int
+  call   Call     @relation(fields: [callId], references: [id], onDelete: Cascade)
+  role   String // caller | desk
+  text   String
+  intent String?
+  at     DateTime @default(now())
+
+  @@index([callId])
+}
+
+model Booking {
+  id          Int       @id @default(autoincrement())
+  ref         String    @unique
+  serviceId   Int?
+  serviceName String
+  start       DateTime
+  end         DateTime
+  name        String
+  phone       String
+  status      String    @default("Confirmed") // Confirmed | Cancelled
+  callId      Int?
+  call        Call?     @relation(fields: [callId], references: [id], onDelete: SetNull)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  messages    Message[]
+
+  @@index([start])
+}
+
+model Callback {
+  id        Int      @id @default(autoincrement())
+  callId    Int?
+  call      Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
+  name      String
+  phone     String
+  reason    String
+  status    String   @default("Waiting") // Waiting | Called | Done
+  createdAt DateTime @default(now())
+}
+
+// Confirmation texts. "Recorded" when no sending service is set up.
+model Message {
+  id        Int      @id @default(autoincrement())
+  to        String
+  body      String
+  status    String   @default("Recorded") // Recorded | Sent | Failed
+  bookingId Int?
+  booking   Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  callId    Int?
+  call      Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+}
