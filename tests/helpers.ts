@@ -2,6 +2,7 @@
 import { answerFromChunks } from "@/lib/desk/knowledge";
 import { applyEvents, initialState, step } from "@/lib/desk/engine";
 import { CLINIC, HOURS, KNOWLEDGE, SERVICES } from "@/lib/desk/clinic";
+import { profileFor } from "@/lib/desk/profiles";
 import { chunkText } from "@/lib/desk/search";
 import { parseHhmm, zonedToUtc } from "@/lib/desk/time";
 import type { DeskContext, DeskEvent, DeskState, ExistingBooking } from "@/lib/desk/types";
@@ -31,6 +32,22 @@ export function makeCtx(over: Partial<DeskContext> = {}): DeskContext {
     random: seq([0.3801, 0.52, 0.77, 0.11]),
     ...over,
   };
+}
+
+/** A context for any kind of business, with its own services, hours, pages and rules. */
+export function makeCtxFor(key: string, over: Partial<DeskContext> = {}): DeskContext {
+  const p = profileFor(key);
+  const pchunks = p.knowledge.flatMap((k) => chunkText(k.text).map((c) => ({ ...c, sourceTitle: k.title })));
+  return makeCtx({
+    businessName: p.business.spokenName,
+    services: p.services.map((s, i) => ({ id: i + 1, ...s })),
+    hours: p.hours.map((h) => (h ? { open: parseHhmm(h.open), close: parseHhmm(h.close) } : null)),
+    answer: (q, prev) => answerFromChunks(q, prev, pchunks),
+    minNoticeMinutes: p.business.minNoticeMinutes,
+    refPrefix: p.business.refPrefix,
+    rules: p.rules,
+    ...over,
+  });
 }
 
 export function booking(ref: string, day: string, time: string, minutes: number, extra: Partial<ExistingBooking> = {}): ExistingBooking {

@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { duration, OUTCOME_COLOR, OutcomePill } from "@/components/Pill";
 import { prisma } from "@/lib/db";
+import { currentBusiness } from "@/lib/current";
+import { profileFor } from "@/lib/desk/profiles";
 import { minutesText, overview } from "@/lib/desk/stats";
 import { OUTCOMES } from "@/lib/desk/summary";
 import { addDays, appTimeZone, shortDay, spokenDay, spokenTime, toLocal, WEEKDAYS } from "@/lib/desk/time";
@@ -17,15 +19,18 @@ function Stat({ label, value, note, accent }: { label: string; value: string | n
   );
 }
 
-export default async function Overview() {
+export default async function Overview({ searchParams }: { searchParams: { b?: string } }) {
   const tz = appTimeZone();
   const now = new Date();
   const since = new Date(now.getTime() - 21 * 86_400_000);
+  const business = await currentBusiness(searchParams.b);
+  const businessId = business?.id ?? -1;
+  const words = profileFor(business?.kind).rules.words;
   const [calls, waiting, latest, hours] = await Promise.all([
-    prisma.call.findMany({ where: { startedAt: { gte: since } }, select: { startedAt: true, endedAt: true, outcome: true, afterHours: true, events: true } }),
-    prisma.callback.count({ where: { status: "Waiting" } }),
-    prisma.call.findMany({ orderBy: { startedAt: "desc" }, take: 7 }),
-    prisma.openingHours.findMany(),
+    prisma.call.findMany({ where: { businessId, startedAt: { gte: since } }, select: { startedAt: true, endedAt: true, outcome: true, afterHours: true, events: true } }),
+    prisma.callback.count({ where: { businessId, status: "Waiting" } }),
+    prisma.call.findMany({ where: { businessId }, orderBy: { startedAt: "desc" }, take: 7 }),
+    prisma.openingHours.findMany({ where: { businessId } }),
   ]);
   const s = overview(calls, now, tz);
   const open = hours.filter((h) => !h.closed);
@@ -51,7 +56,9 @@ export default async function Overview() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p className="label">{spokenDay(today)}</p>
+          <p className="label">
+            {business?.name} · {spokenDay(today)}
+          </p>
           <h1 className="mt-1 text-2xl font-semibold md:text-3xl">
             Your front desk <span className="glow-text">at a glance</span>
           </h1>
@@ -61,11 +68,11 @@ export default async function Overview() {
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Stat label="Calls today" value={s.callsToday} note={`${s.callsWeek} this week`} />
-        <Stat label="Bookings made" value={s.bookingsWeek} note={`${s.movedOrCancelledWeek} moved or cancelled`} accent="text-emerald-300" />
-        <Stat label="Questions answered" value={s.questionsWeek} note="prices, insurance, parking…" accent="text-violet-300" />
+        <Stat label={`${words.booking[0].toUpperCase()}${words.booking.slice(1)}s booked`} value={s.bookingsWeek} note={`${s.movedOrCancelledWeek} moved or cancelled`} accent="text-emerald-300" />
+        <Stat label="Questions answered" value={s.questionsWeek} note={words.topics} accent="text-violet-300" />
         <Stat label="Call-backs waiting" value={waiting} note={waiting ? "people to ring back" : "all caught up"} accent={waiting ? "text-amber-300" : "text-white"} />
         <Stat label="Average call" value={duration(new Date(0), new Date(s.avgSeconds * 1000))} note="minutes : seconds" />
-        <Stat label="After-hours calls" value={s.afterHoursWeek} note="handled while the clinic was closed" accent="text-cyan-300" />
+        <Stat label="After-hours calls" value={s.afterHoursWeek} note={`handled while ${words.place} was closed`} accent="text-cyan-300" />
         <div className="card col-span-2 overflow-hidden p-4">
           <div className="absolute inset-0 bg-gradient-to-br from-fuchsia-500/10 via-transparent to-cyan-500/10" />
           <div className="relative">
@@ -162,7 +169,7 @@ export default async function Overview() {
             return (
               <li key={c.id}>
                 <Link href={`/desk/calls/${c.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 py-3 transition hover:bg-white/[0.03]">
-                  <span className="w-28 shrink-0 text-sm text-slate-400">{l.day === today ? "Today" : l.day === addDays(today, -1) ? "Yesterday" : shortDay(l.day)} {spokenTime(l.minutes)}</span>
+                  <span className="w-36 shrink-0 whitespace-nowrap text-sm text-slate-400">{l.day === today ? "Today" : l.day === addDays(today, -1) ? "Yesterday" : shortDay(l.day)} {spokenTime(l.minutes)}</span>
                   <span className="w-24 shrink-0"><OutcomePill outcome={c.outcome} /></span>
                   <span className="min-w-0 flex-1 truncate text-sm text-slate-200">{c.summary ?? "Call in progress…"}</span>
                   <span className="text-xs tabular-nums text-slate-500">{c.channel === "phone" ? "Phone" : "Website"} · {duration(c.startedAt, c.endedAt)}</span>

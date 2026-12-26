@@ -1,19 +1,22 @@
 import { addText, deleteSource, importUrl } from "../actions";
+import { Notice } from "@/components/Notice";
 import { prisma } from "@/lib/db";
+import { currentBusiness } from "@/lib/current";
 
 export const dynamic = "force-dynamic";
 
-export default async function Knowledge({ searchParams }: { searchParams: { error?: string; added?: string } }) {
-  const sources = await prisma.source.findMany({ orderBy: { id: "asc" }, include: { _count: { select: { chunks: true } } } });
+export default async function Knowledge({ searchParams }: { searchParams: { error?: string; added?: string; b?: string } }) {
+  const business = await currentBusiness(searchParams.b);
+  const sources = await prisma.source.findMany({ where: { businessId: business?.id ?? -1 }, orderBy: { id: "asc" }, include: { _count: { select: { chunks: true } } } });
+  const hidden = <input type="hidden" name="b" value={business?.slug} />;
   return (
     <div className="space-y-5">
       <div>
-        <p className="label">The desk answers questions only from these pages</p>
+        <p className="label">{business?.name} · the desk answers questions only from these pages</p>
         <h1 className="mt-1 text-2xl font-semibold">What it knows</h1>
         <p className="mt-1 max-w-2xl text-sm text-slate-400">Prices, services and opening hours come from Settings. Everything else callers ask about is answered from the pages below, in one or two sentences.</p>
       </div>
-      {searchParams.error && <p className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{searchParams.error}</p>}
-      {searchParams.added && <p className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">Added. The desk can answer from it straight away.</p>}
+      <Notice error={searchParams.error} ok={searchParams.added ? "Added. The desk can answer from it straight away." : undefined} />
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="grid content-start gap-3 sm:grid-cols-2">
@@ -23,6 +26,7 @@ export default async function Knowledge({ searchParams }: { searchParams: { erro
                 <p className="font-semibold">{s.title}</p>
                 <form action={deleteSource}>
                   <input type="hidden" name="id" value={s.id} />
+                  {hidden}
                   <button className="rounded-lg px-2 py-0.5 text-xs text-slate-500 transition hover:bg-rose-500/10 hover:text-rose-300" aria-label={`Delete ${s.title}`}>
                     Delete
                   </button>
@@ -40,13 +44,15 @@ export default async function Knowledge({ searchParams }: { searchParams: { erro
         <div className="space-y-5">
           <form action={addText} className="card space-y-3 p-5">
             <p className="label">Add text</p>
+            {hidden}
             <input name="title" className="input" placeholder="Title, e.g. Holiday hours" required maxLength={200} />
             <textarea name="text" className="input min-h-[140px]" placeholder={"Write it as you would say it.\nUse lines starting with # for headings."} required />
             <button className="btn-primary w-full">Add to what it knows</button>
           </form>
           <form action={importUrl} className="card space-y-3 p-5">
             <p className="label">Import a page from your website</p>
-            <input name="url" type="url" className="input" placeholder="https://your-clinic.com/faq" required />
+            {hidden}
+            <input name="url" type="url" className="input" placeholder="https://your-business.com/faq" required />
             <button className="btn-outline w-full">Import page</button>
             <p className="text-xs text-slate-500">Only public pages can be imported. Addresses inside private networks are refused.</p>
           </form>

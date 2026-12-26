@@ -1,21 +1,24 @@
 import Link from "next/link";
 import { duration, OutcomePill } from "@/components/Pill";
 import { prisma } from "@/lib/db";
+import { currentBusiness } from "@/lib/current";
 import { OUTCOMES } from "@/lib/desk/summary";
 import { addDays, appTimeZone, shortDay, spokenTime, toLocal } from "@/lib/desk/time";
 
 export const dynamic = "force-dynamic";
 const PER_PAGE = 25;
 
-export default async function Calls({ searchParams }: { searchParams: { outcome?: string; page?: string } }) {
+export default async function Calls({ searchParams }: { searchParams: { outcome?: string; page?: string; b?: string } }) {
   const tz = appTimeZone();
+  const business = await currentBusiness(searchParams.b);
+  const businessId = business?.id ?? -1;
   const outcome = OUTCOMES.includes(searchParams.outcome as (typeof OUTCOMES)[number]) ? searchParams.outcome : undefined;
   const page = Math.max(1, Number(searchParams.page) || 1);
-  const where = outcome ? { outcome } : {};
+  const where = outcome ? { businessId, outcome } : { businessId };
   const [calls, total, counts] = await Promise.all([
     prisma.call.findMany({ where, orderBy: { startedAt: "desc" }, skip: (page - 1) * PER_PAGE, take: PER_PAGE, include: { _count: { select: { turns: true } } } }),
     prisma.call.count({ where }),
-    prisma.call.groupBy({ by: ["outcome"], _count: true }),
+    prisma.call.groupBy({ by: ["outcome"], where: { businessId }, _count: true }),
   ]);
   const today = toLocal(new Date(), tz).day;
   const pages = Math.max(1, Math.ceil(total / PER_PAGE));
@@ -24,7 +27,7 @@ export default async function Calls({ searchParams }: { searchParams: { outcome?
   return (
     <div className="space-y-5">
       <div>
-        <p className="label">Every call the desk took</p>
+        <p className="label">Every call the desk took for {business?.name}</p>
         <h1 className="mt-1 text-2xl font-semibold">Calls</h1>
       </div>
       <div className="flex flex-wrap gap-2">

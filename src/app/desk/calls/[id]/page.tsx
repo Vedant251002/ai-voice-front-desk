@@ -2,7 +2,9 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { CALLBACK_TONE, duration, OutcomePill, Pill } from "@/components/Pill";
 import { prisma } from "@/lib/db";
+import { profileFor } from "@/lib/desk/profiles";
 import { appTimeZone, shortDay, spokenTime, toLocal } from "@/lib/desk/time";
+import { bookingTitle, detailsOf, whenText } from "@/lib/desk/wording";
 
 export const dynamic = "force-dynamic";
 
@@ -11,9 +13,10 @@ export default async function CallDetail({ params }: { params: { id: string } })
   if (!Number.isInteger(id)) notFound();
   const call = await prisma.call.findUnique({
     where: { id },
-    include: { turns: { orderBy: [{ at: "asc" }, { id: "asc" }] }, bookings: true, callbacks: true, messages: { orderBy: { id: "asc" } } },
+    include: { business: true, turns: { orderBy: [{ at: "asc" }, { id: "asc" }] }, bookings: true, callbacks: true, messages: { orderBy: { id: "asc" } } },
   });
   if (!call) notFound();
+  const rules = profileFor(call.business.kind).rules;
   const tz = appTimeZone();
   const at = (d: Date) => {
     const l = toLocal(d, tz);
@@ -25,8 +28,8 @@ export default async function CallDetail({ params }: { params: { id: string } })
 
   return (
     <div className="space-y-5">
-      <Link href="/desk/calls" className="text-sm text-slate-400 hover:text-white">
-        ← All calls
+      <Link href={`/desk/calls?b=${call.business.slug}`} className="text-sm text-slate-400 hover:text-white">
+        ← All calls for {call.business.name}
       </Link>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
@@ -73,8 +76,9 @@ export default async function CallDetail({ params }: { params: { id: string } })
                 <p className="label">Booking</p>
                 <Pill tone={b.status === "Cancelled" ? "rose" : "green"}>{b.status}</Pill>
               </div>
-              <p className="mt-2 text-lg font-semibold">{b.serviceName}</p>
-              <p className="text-sm text-slate-300">{at(b.start)}</p>
+              <p className="mt-2 text-lg font-semibold">{bookingTitle(b, rules)}</p>
+              <p className="text-sm text-slate-300">{whenText(b.start, tz, rules)}</p>
+              {detailsOf(b).address && <p className="text-sm text-slate-400">{detailsOf(b).address}</p>}
               <p className="mt-2 text-sm text-slate-400">
                 {b.name} · {b.phone.length === 10 ? `${b.phone.slice(0, 3)}-${b.phone.slice(3, 6)}-${b.phone.slice(6)}` : b.phone}
               </p>

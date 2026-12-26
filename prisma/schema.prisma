@@ -1,3 +1,6 @@
+// Local development and tests use SQLite (this file). When DATABASE_URL is a
+// Postgres address, scripts/prepare-db.mjs writes prisma/postgres/schema.prisma
+// from this file with the Postgres provider, and uses that instead.
 generator client {
   provider = "prisma-client-js"
 }
@@ -7,45 +10,68 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// The business the desk answers for.
+// A business the desk answers for. `kind` is its profile (clinic, salon,
+// restaurant, repair, office), which sets what a booking needs.
 model Business {
-  id          Int    @id @default(autoincrement())
-  name        String
-  spokenName  String
-  greeting    String
-  phone       String @default("")
-  address     String @default("")
-  refPrefix   String @default("LK")
-  minNotice   Int    @default(60) // minutes
-  voiceNote   String @default("")
+  id         Int            @id @default(autoincrement())
+  slug       String         @unique
+  kind       String         @default("clinic")
+  sort       Int            @default(0)
+  name       String
+  spokenName String
+  greeting   String
+  phone      String         @default("")
+  address    String         @default("")
+  refPrefix  String         @default("LK")
+  minNotice  Int            @default(60) // minutes
+  voiceNote  String         @default("")
+  services   Service[]
+  hours      OpeningHours[]
+  sources    Source[]
+  calls      Call[]
+  bookings   Booking[]
+  callbacks  Callback[]
+  messages   Message[]
 }
 
 model Service {
-  id       Int     @id @default(autoincrement())
-  name     String
-  minutes  Int
-  price    Int
-  keywords String  @default("") // comma separated; "~" marks a symptom word
-  active   Boolean @default(true)
-  sort     Int     @default(0)
+  id         Int      @id @default(autoincrement())
+  businessId Int
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String
+  minutes    Int
+  price      Int
+  keywords   String   @default("") // comma separated; "~" marks a symptom word
+  active     Boolean  @default(true)
+  sort       Int      @default(0)
+
+  @@index([businessId])
 }
 
 // Opening hours for one weekday (0 = Sunday).
 model OpeningHours {
-  weekday Int     @id
-  open    String  @default("09:00")
-  close   String  @default("17:00")
-  closed  Boolean @default(false)
+  businessId Int
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  weekday    Int
+  open       String   @default("09:00")
+  close      String   @default("17:00")
+  closed     Boolean  @default(false)
+
+  @@id([businessId, weekday])
 }
 
 // A page or a piece of text the desk answers questions from.
 model Source {
-  id        Int      @id @default(autoincrement())
-  title     String
-  url       String?
-  text      String
-  createdAt DateTime @default(now())
-  chunks    Chunk[]
+  id         Int      @id @default(autoincrement())
+  businessId Int
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  title      String
+  url        String?
+  text       String
+  createdAt  DateTime @default(now())
+  chunks     Chunk[]
+
+  @@index([businessId])
 }
 
 model Chunk {
@@ -54,10 +80,14 @@ model Chunk {
   source   Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
   heading  String
   text     String
+
+  @@index([sourceId])
 }
 
 model Call {
   id          Int        @id @default(autoincrement())
+  businessId  Int
+  business    Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
   channel     String     @default("web") // web | phone
   externalId  String?    @unique // the phone provider's call id
   startedAt   DateTime   @default(now())
@@ -74,7 +104,8 @@ model Call {
   callbacks   Callback[]
   messages    Message[]
 
-  @@index([startedAt])
+  @@index([businessId, startedAt])
+  @@index([endedAt])
 }
 
 model Turn {
@@ -91,6 +122,8 @@ model Turn {
 
 model Booking {
   id          Int       @id @default(autoincrement())
+  businessId  Int
+  business    Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
   ref         String    @unique
   serviceId   Int?
   serviceName String
@@ -98,6 +131,8 @@ model Booking {
   end         DateTime
   name        String
   phone       String
+  partySize   Int? // guests, for restaurants
+  details     String    @default("{}") // JSON: address, stylist, seating, meeting type, priority
   status      String    @default("Confirmed") // Confirmed | Cancelled
   callId      Int?
   call        Call?     @relation(fields: [callId], references: [id], onDelete: SetNull)
@@ -105,29 +140,48 @@ model Booking {
   updatedAt   DateTime  @updatedAt
   messages    Message[]
 
-  @@index([start])
+  @@index([businessId, start])
 }
 
 model Callback {
-  id        Int      @id @default(autoincrement())
-  callId    Int?
-  call      Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
-  name      String
-  phone     String
-  reason    String
-  status    String   @default("Waiting") // Waiting | Called | Done
-  createdAt DateTime @default(now())
+  id         Int      @id @default(autoincrement())
+  businessId Int
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  callId     Int?
+  call       Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
+  name       String
+  phone      String
+  reason     String
+  status     String   @default("Waiting") // Waiting | Called | Done
+  createdAt  DateTime @default(now())
+
+  @@index([businessId])
 }
 
 // Confirmation texts. "Recorded" when no sending service is set up.
 model Message {
-  id        Int      @id @default(autoincrement())
-  to        String
-  body      String
-  status    String   @default("Recorded") // Recorded | Sent | Failed
-  bookingId Int?
-  booking   Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
-  callId    Int?
-  call      Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
-  createdAt DateTime @default(now())
+  id         Int      @id @default(autoincrement())
+  businessId Int
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  to         String
+  body       String
+  status     String   @default("Recorded") // Recorded | Sent | Failed
+  bookingId  Int?
+  booking    Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  callId     Int?
+  call       Call?    @relation(fields: [callId], references: [id], onDelete: SetNull)
+  createdAt  DateTime @default(now())
+
+  @@index([businessId])
+}
+
+// How many things one visitor (by IP address or phone number) has created in
+// an hour, so a public demo can't be flooded. Kept in the database so the
+// limit holds across every server instance.
+model Quota {
+  key    String
+  bucket String // the hour, e.g. 2026-12-26T10
+  count  Int    @default(0)
+
+  @@id([key, bucket])
 }

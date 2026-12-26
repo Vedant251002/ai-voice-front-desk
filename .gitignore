@@ -39,3 +39,6 @@ next-env.d.ts
 *.db
 *.db-journal
 .env
+
+# written from prisma/schema.prisma when DATABASE_URL is Postgres
+/prisma/postgres/

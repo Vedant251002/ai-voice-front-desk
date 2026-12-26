@@ -20,10 +20,19 @@ const PALETTE: Record<OrbState, { a: RGB; b: RGB; c: RGB }> = {
 const mix = (x: RGB, y: RGB, k: number): RGB => [x[0] + (y[0] - x[0]) * k, x[1] + (y[1] - x[1]) * k, x[2] + (y[2] - x[2]) * k];
 const rgba = (c: RGB, a: number) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
 
-export function Orb({ state, level, onTap, label }: { state: OrbState; level: React.MutableRefObject<number>; onTap?: () => void; label: string }) {
+/** "217 70 239" → [217, 70, 239]. */
+function rgbOf(s?: string): RGB | null {
+  const n = (s ?? "").split(/\s+/).map(Number);
+  return n.length === 3 && n.every((x) => Number.isFinite(x)) ? [n[0], n[1], n[2]] : null;
+}
+
+export function Orb({ state, level, onTap, label, tint }: { state: OrbState; level: React.MutableRefObject<number>; onTap?: () => void; label: string; tint?: [string, string] }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const tintRef = useRef(tint);
+  tintRef.current = tint;
 
   useEffect(() => {
     const el = canvas.current;
@@ -52,10 +61,15 @@ export function Orb({ state, level, onTap, label }: { state: OrbState; level: Re
     const ro = new ResizeObserver(resize);
     ro.observe(el);
 
+    let tagged = 0;
     const frame = (now: number) => {
       const t = (now - start) / 1000;
       const s = stateRef.current;
-      const target = PALETTE[s];
+      // The business's own colours tint the orb while idle and speaking.
+      const ta = rgbOf(tintRef.current?.[0]);
+      const tb = rgbOf(tintRef.current?.[1]);
+      const base = PALETTE[s];
+      const target = ta && tb && (s === "idle" || s === "speaking") ? { a: mix(base.a, ta, 0.9), b: mix(base.b, tb, 0.9), c: mix(ta, tb, 0.5) } : base;
       colors.a = mix(colors.a, target.a, 0.06);
       colors.b = mix(colors.b, target.b, 0.06);
       colors.c = mix(colors.c, target.c, 0.06);
@@ -66,6 +80,12 @@ export function Orb({ state, level, onTap, label }: { state: OrbState; level: Re
             ? 0.12 + 0.05 * Math.sin(t * 5)
             : Math.min(1, level.current);
       smooth += (want - smooth) * (want > smooth ? 0.35 : 0.12);
+      // For automated checks: the state and level the orb is drawing, ten times a second.
+      if (button.current && now - tagged > 100) {
+        tagged = now;
+        button.current.dataset.state = s;
+        button.current.dataset.level = smooth.toFixed(3);
+      }
       spin += s === "thinking" || s === "connecting" ? 0.045 : s === "speaking" ? 0.012 : 0.004;
 
       const cx = w / 2;
@@ -191,7 +211,7 @@ export function Orb({ state, level, onTap, label }: { state: OrbState; level: Re
   }, [level]);
 
   return (
-    <button type="button" onClick={onTap} aria-label={label} title={label} className="group relative block aspect-square w-full max-w-[420px] cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/60">
+    <button ref={button} type="button" data-testid="orb" onClick={onTap} aria-label={label} title={label} className="group relative block aspect-square w-full max-w-[420px] cursor-pointer touch-manipulation rounded-full outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/60">
       <canvas ref={canvas} className="h-full w-full" />
     </button>
   );

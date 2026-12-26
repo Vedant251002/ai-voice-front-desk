@@ -7,7 +7,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "db:push": "prisma db push",
+    "postinstall": "node scripts/prepare-db.mjs generate",
+    "vercel-build": "node scripts/prepare-db.mjs vercel-build",
+    "db:generate": "node scripts/prepare-db.mjs generate",
+    "db:push": "node scripts/prepare-db.mjs push",
     "db:seed": "tsx prisma/seed.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

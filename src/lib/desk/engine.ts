@@ -1,17 +1,46 @@
 // The front desk's conversation: one call to `step` per thing the caller says.
 // It works out what they want, asks for one missing detail at a time, checks
-// the calendar, and books, moves or cancels appointments. It never needs an AI
-// service, so every decision is predictable and tested.
+// the calendar, and books, moves or cancels bookings. What it asks for, and
+// how the calendar fills up, come from the business's profile (a clinic, a
+// salon, a restaurant, a home repair service, an office…). It never needs an
+// AI service, so every decision is predictable and tested.
 import { asksForDetail, detectIntent, dontKnow, isAbort, type Intent, yesNo } from "./intent";
-import { findName, findPhone, findRef, findService, firstName, formatPhone, normalize, parseDate, parseTime, samePhone, stripRef, type TimeAsk } from "./parse";
+import {
+  addressIn,
+  choiceIn,
+  findName,
+  findPhone,
+  findRef,
+  findService,
+  firstName,
+  formatPhone,
+  isUrgent,
+  loosePartyIn,
+  normalize,
+  parseDate,
+  parseTime,
+  partyIn,
+  samePhone,
+  stripRef,
+  type TimeAsk,
+} from "./parse";
+import { ANY_WORDS, rulesFor } from "./profiles";
 import { addDays, daysBetween, spokenDay, spokenTime, spokenWhen, toLocal, weekdayOf, WEEKDAYS, zonedToUtc } from "./time";
-import type { Awaiting, DeskContext, DeskEvent, DeskState, ExistingBooking, ServiceInfo, Slot, StepResult } from "./types";
+import type { Awaiting, ChoiceSlot, DeskContext, DeskEvent, DeskState, ExistingBooking, Rules, ServiceInfo, Slot, StepResult } from "./types";
 
 export { initialState } from "./types";
 
 const MAX_DAYS_AHEAD = 60;
 
+/** The business's booking rules (the physio clinic's when none are given). */
+export function rulesOf(ctx: Pick<DeskContext, "rules">): Rules {
+  return ctx.rules ?? rulesFor("clinic");
+}
+
 // ---------------------------------------------------------------- calendar
+
+/** What a booking needs from the calendar besides a time: guests, a named stylist, an emergency slot. */
+export type Need = { party?: number; staff?: string; urgent?: boolean };
 
 function widestHours(ctx: DeskContext): [number, number] {
   const open = ctx.hours.filter(Boolean) as { open: number; close: number }[];
@@ -19,9 +48,43 @@ function widestHours(ctx: DeskContext): [number, number] {
   return [Math.min(...open.map((h) => h.open)), Math.max(...open.map((h) => h.close))];
 }
 
+function staffSlot(rules: Rules): ChoiceSlot | undefined {
+  const s = rules.scheduling;
+  return s.type === "staff" ? rules.choices.find((c) => c.key === s.slot) : undefined;
+}
+
+/**
+ * Whether the calendar is full at this time for this booking, by the
+ * business's rules: one booking at a time, a free stylist, enough free seats,
+ * or room in an arrival window.
+ */
+export function capacityFull(start: Date, end: Date, need: Need, bookings: ExistingBooking[], rules: Rules, ignoreRef?: string) {
+  const live = bookings.filter((b) => b.status === "Confirmed" && b.ref !== ignoreRef && start < b.end && end > b.start);
+  const s = rules.scheduling;
+  if (s.type === "covers") return live.reduce((n, b) => n + (b.partySize ?? 2), 0) + (need.party ?? 2) > s.maxCovers;
+  if (s.type === "windows") return live.length >= s.perWindow + (need.urgent ? 1 : 0);
+  if (s.type === "staff") {
+    const names = staffSlot(rules)?.options.map((o) => o.value) ?? [];
+    const busy = (n: string) => live.some((b) => b.details?.[s.slot] === n);
+    if (need.staff && names.includes(need.staff)) return busy(need.staff);
+    const unassigned = live.filter((b) => !names.includes(b.details?.[s.slot] ?? "")).length;
+    return names.filter((n) => !busy(n)).length - unassigned <= 0;
+  }
+  return live.length > 0;
+}
+
+/** The stylist (or other staff member) who takes a booking: the one asked for, or the first free. */
+export function assignStaff(start: Date, end: Date, need: Need, bookings: ExistingBooking[], rules: Rules, ignoreRef?: string) {
+  const slot = staffSlot(rules);
+  if (!slot) return undefined;
+  if (need.staff && slot.options.some((o) => o.value === need.staff)) return need.staff;
+  const live = bookings.filter((b) => b.status === "Confirmed" && b.ref !== ignoreRef && start < b.end && end > b.start);
+  return slot.options.map((o) => o.value).find((n) => !live.some((b) => b.details?.[slot.key] === n));
+}
+
 export type SlotProblem = "closed" | "beforeOpen" | "afterClose" | "past" | "notice" | "taken" | "tooFar";
 
-export function slotProblem(day: string, time: number, minutes: number, ctx: DeskContext, ignoreRef?: string): SlotProblem | null {
+export function slotProblem(day: string, time: number, minutes: number, ctx: DeskContext, ignoreRef?: string, need: Need = {}): SlotProblem | null {
   const hours = ctx.hours[weekdayOf(day)];
   if (!hours) return "closed";
   if (time < hours.open) return "beforeOpen";
@@ -29,25 +92,32 @@ export function slotProblem(day: string, time: number, minutes: number, ctx: Des
   const start = zonedToUtc(day, time, ctx.tz);
   const end = new Date(start.getTime() + minutes * 60_000);
   if (start.getTime() <= ctx.now.getTime()) return "past";
-  if (start.getTime() - ctx.now.getTime() < (ctx.minNoticeMinutes ?? 60) * 60_000) return "notice";
+  const notice = need.urgent ? 0 : (ctx.minNoticeMinutes ?? 60);
+  if (start.getTime() - ctx.now.getTime() < notice * 60_000) return "notice";
   if (daysBetween(toLocal(ctx.now, ctx.tz).day, day) > MAX_DAYS_AHEAD) return "tooFar";
-  const clash = ctx.bookings.some((b) => b.status === "Confirmed" && b.ref !== ignoreRef && start < b.end && end > b.start);
-  return clash ? "taken" : null;
+  return capacityFull(start, end, need, ctx.bookings, rulesOf(ctx), ignoreRef) ? "taken" : null;
 }
 
-/** Free start times on a day between `from` and `to` (minutes), every `step` minutes. */
-export function freeTimes(day: string, minutes: number, ctx: DeskContext, from = 0, to = 24 * 60, ignoreRef?: string, step = 30) {
+/** The start times a day offers: every few minutes, or the start of each arrival window. */
+function candidates(day: string, minutes: number, ctx: DeskContext) {
   const hours = ctx.hours[weekdayOf(day)];
   if (!hours) return [];
+  const r = rulesOf(ctx);
+  if (r.scheduling.type === "windows") return r.scheduling.windows.filter((w) => w.from >= hours.open && w.to <= hours.close).map((w) => w.from);
   const out: number[] = [];
-  const first = Math.ceil(Math.max(from, hours.open) / step) * step;
-  for (let t = first; t + minutes <= hours.close && t < to; t += step) if (!slotProblem(day, t, minutes, ctx, ignoreRef)) out.push(t);
+  for (let t = Math.ceil(hours.open / r.step) * r.step; t + minutes <= hours.close; t += r.step) out.push(t);
   return out;
 }
 
+/** Free start times on a day between `from` and `to` (minutes). */
+export function freeTimes(day: string, minutes: number, ctx: DeskContext, from = 0, to = 24 * 60, ignoreRef?: string, need: Need = {}) {
+  const windows = rulesOf(ctx).scheduling.type === "windows";
+  return candidates(day, minutes, ctx).filter((t) => (windows ? t < to && t + minutes > from : t >= from && t < to) && !slotProblem(day, t, minutes, ctx, ignoreRef, need));
+}
+
 /** The nearest free times to the one asked for: the same day first, then the next open days. */
-export function alternatives(day: string, desired: number, minutes: number, ctx: DeskContext, ignoreRef?: string, count = 3): Slot[] {
-  const same = freeTimes(day, minutes, ctx, 0, 24 * 60, ignoreRef);
+export function alternatives(day: string, desired: number, minutes: number, ctx: DeskContext, ignoreRef?: string, count = 3, need: Need = {}): Slot[] {
+  const same = freeTimes(day, minutes, ctx, 0, 24 * 60, ignoreRef, need);
   if (same.length) {
     const picks = same
       .map((t) => ({ t, d: Math.abs(t - desired) + (t < desired ? 1 : 0) }))
@@ -56,12 +126,12 @@ export function alternatives(day: string, desired: number, minutes: number, ctx:
       .map((x) => ({ day, time: x.t }))
       .sort((a, b) => a.time - b.time);
     // Only one time left that day: add the nearest times on the next open day too.
-    if (picks.length === 1 && count > 1) return [...picks, ...alternatives(firstOpenDay(addDays(day, 1), ctx), desired, minutes, ctx, ignoreRef, count - 1).filter((s) => s.day !== day)];
+    if (picks.length === 1 && count > 1) return [...picks, ...alternatives(firstOpenDay(addDays(day, 1), ctx), desired, minutes, ctx, ignoreRef, count - 1, need).filter((s) => s.day !== day)];
     return picks;
   }
   for (let i = 1; i <= 14; i++) {
     const next = addDays(day, i);
-    const times = freeTimes(next, minutes, ctx, 0, 24 * 60, ignoreRef);
+    const times = freeTimes(next, minutes, ctx, 0, 24 * 60, ignoreRef, need);
     if (times.length) {
       return times
         .map((t) => ({ t, d: Math.abs(t - desired) }))
@@ -75,8 +145,8 @@ export function alternatives(day: string, desired: number, minutes: number, ctx:
 }
 
 /** A spread of free times on a day (earliest, middle, latest) to suggest. */
-function suggestions(day: string, minutes: number, ctx: DeskContext, from = 0, to = 24 * 60, ignoreRef?: string): Slot[] {
-  const times = freeTimes(day, minutes, ctx, from, to, ignoreRef);
+function suggestions(day: string, minutes: number, ctx: DeskContext, from = 0, to = 24 * 60, ignoreRef?: string, need: Need = {}): Slot[] {
+  const times = freeTimes(day, minutes, ctx, from, to, ignoreRef, need);
   if (times.length <= 3) return times.map((time) => ({ day, time }));
   const picks = [times[0], times[Math.floor(times.length / 2)], times[times.length - 1]];
   return picks.map((time) => ({ day, time }));
@@ -97,6 +167,8 @@ function list(items: string[], joiner = "or") {
   return `${items.slice(0, -1).join(", ")} ${joiner} ${items[items.length - 1]}`;
 }
 
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
 function today(ctx: DeskContext) {
   return toLocal(ctx.now, ctx.tz).day;
 }
@@ -113,15 +185,36 @@ function onDay(day: string, ctx: DeskContext) {
   return label === "today" || label.startsWith("tomorrow") ? label : `on ${label}`;
 }
 
+function windowAt(time: number, ctx: Pick<DeskContext, "rules">) {
+  const s = rulesOf(ctx).scheduling;
+  return s.type === "windows" ? s.windows.find((w) => w.from === time) : undefined;
+}
+
+/** A start time as said: "4:30 PM", or an arrival window "8 AM to 12 PM". */
+export function slotLabel(time: number, ctx: Pick<DeskContext, "rules">) {
+  const w = windowAt(time, ctx);
+  return w ? `${spokenTime(w.from)} to ${spokenTime(w.to)}` : spokenTime(time);
+}
+
+/** "5 PM tomorrow, Thursday, December 24", or "the 8 AM to 12 PM window on Monday, December 28". */
+export function whenPhrase(day: string, time: number, ctx: DeskContext) {
+  return windowAt(time, ctx) ? `the ${slotLabel(time, ctx)} window ${onDay(day, ctx)}` : spokenWhen(day, time, today(ctx));
+}
+
+/** "at 5 PM on Monday…" or "in the 8 AM to 12 PM window on Monday…". */
+function atWhen(day: string, time: number, ctx: DeskContext) {
+  return `${windowAt(time, ctx) ? "in" : "at"} ${whenPhrase(day, time, ctx)}`;
+}
+
 /** "4 PM, 4:30 PM or 6 PM on Monday, December 29". */
 export function offerText(slots: Slot[], ctx: DeskContext) {
   const days = [...new Set(slots.map((s) => s.day))];
-  return days.map((d) => `${list(slots.filter((s) => s.day === d).map((s) => spokenTime(s.time)))} ${onDay(d, ctx)}`).join(", or ");
+  return days.map((d) => `${list(slots.filter((s) => s.day === d).map((s) => slotLabel(s.time, ctx)))} ${onDay(d, ctx)}`).join(", or ");
 }
 
 function withArticle(name: string) {
   const n = name.toLowerCase();
-  if (/needling$/.test(n)) return n;
+  if (/needling$/.test(n) || (/s$/.test(n) && !/ss$/.test(n))) return n;
   return `${/^[aeiou]/.test(n) ? "an" : "a"} ${n}`;
 }
 
@@ -141,7 +234,7 @@ export function hoursText(ctx: DeskContext) {
   return `We're open ${joined}.${closed.length ? ` We're closed on ${list(closed, "and")}.` : ""}`;
 }
 
-/** When the clinic next opens, or null if it is open now. */
+/** When the business next opens, or null if it is open now. */
 export function nextOpening(ctx: DeskContext): Slot | null {
   const { day, minutes } = toLocal(ctx.now, ctx.tz);
   const h = ctx.hours[weekdayOf(day)];
@@ -195,7 +288,17 @@ function nameMatches(said: string, booked: string) {
 
 function bookingWhen(b: ExistingBooking, ctx: DeskContext) {
   const l = toLocal(b.start, ctx.tz);
-  return spokenWhen(l.day, l.minutes, today(ctx));
+  return whenPhrase(l.day, l.minutes, ctx);
+}
+
+function bookingAt(b: ExistingBooking, ctx: DeskContext) {
+  const l = toLocal(b.start, ctx.tz);
+  return atWhen(l.day, l.minutes, ctx);
+}
+
+/** "sports massage", "table for 4", "plumbing visit". */
+export function bookingLabel(b: { serviceName: string; partySize?: number | null }) {
+  return b.partySize ? `table for ${b.partySize}` : b.serviceName.toLowerCase();
 }
 
 /** Clean up what the caller said a call-back is about. */
@@ -205,39 +308,99 @@ function reasonFrom(text: string) {
   return r.length > 160 ? `${r.slice(0, 157)}...` : r;
 }
 
-type Found = { service: ServiceInfo | null; day: string | null; time: TimeAsk | null; name: string | null; phone: string | null; ref: string | null };
+type Found = {
+  service: ServiceInfo | null;
+  day: string | null;
+  time: TimeAsk | null;
+  name: string | null;
+  phone: string | null;
+  ref: string | null;
+  party: number | null;
+  address: string | null;
+  choices: Record<string, string>;
+  urgent: boolean;
+};
 
 function extract(text: string, state: DeskState, ctx: DeskContext): Found {
+  const r = rulesOf(ctx);
   const prefix = ctx.refPrefix ?? "LK";
   const awaiting = state.awaiting;
   const ref = findRef(text, prefix, awaiting === "ref");
   const phone = findPhone(stripRef(text, prefix));
   const bare = awaiting === "time" || awaiting === "pickAlt" || awaiting === "change";
+  const window = widestHours(ctx);
+
+  // Take out a party size and an address first, so their numbers aren't read as times or dates.
+  let rest = text;
+  let party: number | null = null;
+  if (r.party && !phone) {
+    const p = partyIn(text, awaiting === "party");
+    if (p) {
+      party = p.n;
+      rest = p.rest;
+    } else {
+      const loose = loosePartyIn(text);
+      if (loose && parseTime(loose.rest, { window })) {
+        party = loose.n;
+        rest = loose.rest;
+      }
+    }
+  }
+  let address: string | null = null;
+  if (r.address && awaiting !== "phone" && awaiting !== "lookupPhone" && awaiting !== "verify" && awaiting !== "callerPhone") {
+    const a = addressIn(rest, awaiting === "address");
+    if (a) {
+      address = a.address;
+      rest = a.rest;
+    }
+  }
+  const choices: Record<string, string> = {};
+  for (const c of r.choices) {
+    const v = choiceIn(text, c, awaiting === "choice" && state.choiceKey === c.key, ANY_WORDS);
+    if (v) choices[c.key] = v;
+  }
+
+  const noTime = awaiting === "ref" || awaiting === "phone" || awaiting === "lookupPhone" || awaiting === "verify" || awaiting === "address";
+  let time = noTime ? null : parseTime(rest, { bare, window });
+  // Home visits: a clock time means the arrival window it falls in.
+  if (time?.kind === "exact" && r.scheduling.type === "windows") {
+    const t = time.minutes;
+    const w = r.scheduling.windows.find((x) => t >= x.from && t < x.to);
+    if (w) time = { kind: "exact", minutes: w.from };
+  }
   return {
     service: findService(text, ctx.services),
-    day: parseDate(text, today(ctx)),
-    time: awaiting === "ref" || awaiting === "phone" || awaiting === "lookupPhone" || awaiting === "verify" ? null : parseTime(text, { bare, window: widestHours(ctx) }),
+    day: parseDate(rest, today(ctx)),
+    time,
     name: findName(text, awaiting === "name" || awaiting === "lookupName" || (awaiting === "verify" && !phone)),
     phone,
     ref,
+    party,
+    address,
+    choices,
+    urgent: !!r.urgent && isUrgent(text, r.urgent.keywords),
   };
 }
 
 // ---------------------------------------------------------------- questions
 
 const PRICE = /\b(price|prices|pricing|cost|costs|how much|fee|fees|charge|rate|rates)\b/;
-const HOURS = /\b(hours|open|opening|close|closing|closed)\b/;
+const HOURS = /\b(hours|open|opening|close|closing|closed|do you work|are you working)\b/;
 const SERVICES = /\b(what (services|treatments|kind of|types? of)|what do you (offer|do|treat|have)|which services|services do you|treatments do you|list of services)\b/;
+
+function priceOf(s: ServiceInfo) {
+  return s.price > 0 ? `$${s.price}` : "free";
+}
 
 async function answerQuestion(text: string, state: DeskState, ctx: DeskContext): Promise<{ text: string; topic: string } | null> {
   const t = normalize(text);
+  const r = rulesOf(ctx);
   const svc = findService(text, ctx.services);
-  if (PRICE.test(t) && !/\b(cancel|cancellation|late|no show|missed|parking)\b/.test(t)) {
-    if (svc) return { text: `${withArticle(svc.name).replace(/^./, (c) => c.toUpperCase())} is ${svc.minutes} minutes and costs $${svc.price}.`, topic: "Prices" };
-    if (!/\b(insurance|parking)\b/.test(t))
-      return { text: `${list(ctx.services.map((s, i) => `${i === 0 ? withArticle(s.name).replace(/^./, (c) => c.toUpperCase()) : withArticle(s.name)} is $${s.price}`), "and")}.`, topic: "Prices" };
+  if (PRICE.test(t) && !r.pricesFromPages && !/\b(cancel|cancellation|late|no show|missed|parking)\b/.test(t)) {
+    if (svc) return { text: svc.price > 0 ? `${cap(withArticle(svc.name))} is ${svc.minutes} minutes and costs $${svc.price}.` : `${cap(withArticle(svc.name))} is ${svc.minutes} minutes and is free of charge.`, topic: "Prices" };
+    if (!/\b(insurance|parking)\b/.test(t)) return { text: `${list(ctx.services.map((s, i) => `${i === 0 ? cap(withArticle(s.name)) : withArticle(s.name)} is ${priceOf(s)}`), "and")}.`, topic: "Prices" };
   }
-  // Holidays are only in the clinic's own pages.
+  // Holidays are only in the business's own pages.
   if (/\b(holiday|holidays|christmas|new year|new year's|boxing day|thanksgiving|easter|long weekend|stat)\b/.test(t)) {
     const a = await ctx.answer(text, state.lastQuestion ?? "");
     if (a) return a;
@@ -249,36 +412,49 @@ async function answerQuestion(text: string, state: DeskState, ctx: DeskContext):
       const label = dayLabel(day, ctx);
       const open = label === "today" ? "Today" : `On ${label}`;
       return {
-        text: h
-          ? `${open}, we're open ${spokenTime(h.open)} to ${spokenTime(h.close)}.`
-          : `Sorry, we're closed ${label === "today" ? "today" : `on ${WEEKDAYS[weekdayOf(day)]}s`}. ${hoursText(ctx)}`,
+        text: h ? `${open}, we're open ${spokenTime(h.open)} to ${spokenTime(h.close)}.` : `Sorry, we're closed ${label === "today" ? "today" : `on ${WEEKDAYS[weekdayOf(day)]}s`}. ${hoursText(ctx)}`,
         topic: "Opening hours",
       };
     }
     return { text: hoursText(ctx), topic: "Opening hours" };
   }
-  if (SERVICES.test(t)) {
+  if (SERVICES.test(t) && !r.party) {
     return { text: `We offer ${list(ctx.services.map((s) => withArticle(s.name)))}.`, topic: "Services" };
   }
-  const a = await ctx.answer(text, state.lastQuestion ?? "");
-  return a;
+  return ctx.answer(text, state.lastQuestion ?? "");
 }
 
 // ---------------------------------------------------------------- the conversation
 
 type Out = { reply: string; events: DeskEvent[] };
 
+function serviceList(ctx: DeskContext) {
+  return list(ctx.services.map((s) => withArticle(s.name)));
+}
+
+function choiceSlot(state: DeskState, ctx: DeskContext) {
+  return rulesOf(ctx).choices.find((c) => c.key === state.choiceKey);
+}
+
 function prompt(awaiting: Awaiting, state: DeskState, ctx: DeskContext, again = false): string {
   const d = state.draft;
+  const r = rulesOf(ctx);
+  const w = r.words;
   switch (awaiting) {
     case "service":
-      return again
-        ? `Which service is it for? It can be ${list(ctx.services.map((s) => withArticle(s.name)))}.`
-        : `Which service would you like? We offer ${list(ctx.services.map((s) => withArticle(s.name)))}.`;
+      return (again ? w.serviceAgain : w.serviceAsk).replace("{list}", serviceList(ctx));
+    case "party":
+      return again ? (r.party?.again ?? "How many people?") : (r.party?.prompt ?? "How many people?");
+    case "address":
+      return again ? (r.address?.again ?? "What's the address?") : (r.address?.prompt ?? "What's the address?");
+    case "choice": {
+      const c = choiceSlot(state, ctx);
+      return c ? (again ? c.again : c.prompt) : "";
+    }
     case "date":
-      return again ? "Which day would you like to come in? For example, tomorrow or next Monday." : "What day would suit you?";
+      return again ? "Which day would you like? For example, tomorrow or next Monday." : "What day would suit you?";
     case "time":
-      return d.day ? `What time works for you ${onDay(d.day, ctx)}?` : "What time works for you?";
+      return d.day ? `${w.timeAsk} ${onDay(d.day, ctx)}?` : `${w.timeAsk}?`;
     case "pickAlt":
       return state.offered.length ? `Would ${offerText(state.offered, ctx)} work for you?` : "What time would you like instead?";
     case "name":
@@ -291,8 +467,10 @@ function prompt(awaiting: Awaiting, state: DeskState, ctx: DeskContext, again = 
       return state.mode === "reschedule" ? "Shall I go ahead and move it?" : "Shall I book it?";
     case "change":
       return "What would you like to change?";
-    case "ref":
-      return again ? "What's the booking reference? It's L K followed by four digits." : "What's your booking reference? It starts with L K.";
+    case "ref": {
+      const letters = (ctx.refPrefix ?? "LK").split("").join(" ");
+      return again ? `What's the booking reference? It's ${letters} followed by four digits.` : `What's your booking reference? It starts with ${letters}.`;
+    }
     case "verify":
       return again ? "Could you tell me the phone number on the booking?" : "To keep your booking safe, can you tell me the phone number or the name on the booking?";
     case "lookupPhone":
@@ -323,13 +501,65 @@ function ending(ctx: DeskContext) {
   return `Thanks for calling ${ctx.businessName}. Have a lovely day!`;
 }
 
+function needOf(state: DeskState, ctx: DeskContext): Need {
+  const d = state.draft;
+  const slot = staffSlot(rulesOf(ctx));
+  const staff = slot ? d.extras?.[slot.key] : undefined;
+  return { party: d.party, staff: staff && staff !== slot?.anyValue ? staff : undefined, urgent: !!d.extras?.priority };
+}
+
+function oneOf(state: DeskState) {
+  return state.offered.length === 1 ? "Would that work?" : "Would one of those work?";
+}
+
+/** The booking read back before it's made: "a sports massage, 60 minutes, at 10 AM on Monday…". */
+function summaryOf(state: DeskState, svc: ServiceInfo, ctx: DeskContext) {
+  const r = rulesOf(ctx);
+  const d = state.draft;
+  const windows = r.scheduling.type === "windows";
+  const parts: string[] = [];
+  if (r.party) parts.push(`a table for ${d.party}`);
+  else if (d.extras?.priority && r.urgent) parts.push(`an emergency ${svc.name.toLowerCase()}`);
+  else parts.push(windows ? withArticle(svc.name) : `${withArticle(svc.name)}, ${svc.minutes} minutes`);
+  const phrase = (c: ChoiceSlot) => {
+    const v = d.extras?.[c.key];
+    if (!v || v === c.anyValue) return null;
+    const o = c.options.find((x) => x.value === v);
+    return o?.phrase ?? c.phrase.replace("{v}", c.phrase.startsWith("{v}") ? v.toLowerCase() : v);
+  };
+  for (const c of r.choices.filter((c) => c.when === "before")) {
+    const p = phrase(c);
+    if (p) parts.push(p);
+  }
+  let head = parts.join(", ");
+  if (d.address) head += ` at ${d.address}`;
+  const tail: string[] = [atWhen(d.day!, d.time!, ctx)];
+  for (const c of r.choices.filter((c) => c.when === "after")) {
+    const p = phrase(c);
+    if (p) tail.push(p);
+  }
+  if (d.extras?.priority && r.urgent) tail.push(`with the $${r.urgent.fee} emergency call-out fee`);
+  return `${head}, ${tail.join(", ")}`;
+}
+
 /**
  * Moves a booking (new or being moved) forward: checks what's missing or
  * wrong and asks for the next thing. `lead` is said first.
  */
 function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
+  const r = rulesOf(ctx);
   const d = state.draft;
+  // An emergency is said once, the first time it comes up.
+  if (d.extras?.priority && r.urgent && !state.said?.includes("urgent")) {
+    state.said = [...(state.said ?? []), "urgent"];
+    lead = `${lead} ${r.urgent.lead}`.trim();
+  }
   const say = (text: string) => ({ reply: `${lead}${lead && !lead.endsWith(" ") ? " " : ""}${text}`.trim(), events: [] as DeskEvent[] });
+  // A business with one kind of booking (a restaurant's table) doesn't ask which.
+  if (!d.serviceId && ctx.services.length === 1) {
+    d.serviceId = ctx.services[0].id;
+    d.serviceName = ctx.services[0].name;
+  }
   const svc = service(ctx, d.serviceId);
   const ignore = state.mode === "reschedule" ? state.target?.ref : undefined;
 
@@ -343,6 +573,39 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
     set(state, "service");
     return say(`${note}${prompt("service", state, ctx)}`);
   }
+  if (r.party && !d.party) {
+    set(state, "party");
+    return say(prompt("party", state, ctx));
+  }
+  if (r.party && d.party && d.party > r.party.max) {
+    state.note = `a booking for a group of ${d.party}`;
+    state.resume = null;
+    set(state, "callbackOffer");
+    return say(`${r.party.largeGroup} Would you like them to call you back?`);
+  }
+  if (r.address && !d.address) {
+    set(state, "address");
+    return say(prompt("address", state, ctx));
+  }
+  for (const c of r.choices.filter((c) => c.when === "before")) {
+    if (!d.extras?.[c.key]) {
+      state.choiceKey = c.key;
+      set(state, "choice");
+      return say(c.prompt);
+    }
+  }
+  const need = needOf(state, ctx);
+  // An emergency with no day yet: the first day with a free window, earliest first.
+  if (need.urgent && !d.day) {
+    for (let i = 0; i < 8; i++) {
+      const day = addDays(today(ctx), i);
+      if (freeTimes(day, svc.minutes, ctx, 0, 24 * 60, ignore, need).length) {
+        d.day = day;
+        break;
+      }
+    }
+    if (d.day && d.time === undefined && !state.range) state.range = { from: 0, to: 24 * 60, label: "earliest" };
+  }
   if (!d.day) {
     set(state, "date");
     return say(prompt("date", state, ctx));
@@ -350,7 +613,7 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
   const hours = ctx.hours[weekdayOf(d.day)];
   if (!hours) {
     const next = firstOpenDay(d.day, ctx);
-    const alts = alternatives(next, d.time ?? state.range?.from ?? 9 * 60, svc.minutes, ctx, ignore);
+    const alts = alternatives(next, d.time ?? state.range?.from ?? 9 * 60, svc.minutes, ctx, ignore, 3, need);
     const closedDay = WEEKDAYS[weekdayOf(d.day)];
     d.day = undefined;
     d.time = undefined;
@@ -360,30 +623,32 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
     }
     state.offered = alts;
     set(state, "pickAlt");
-    return say(`Sorry, we're closed on ${closedDay}s. The nearest free times are ${offerText(alts, ctx)}. ${state.offered.length === 1 ? "Would that work?" : "Would one of those work?"}`);
+    return say(`Sorry, we're closed on ${closedDay}s. The nearest free times are ${offerText(alts, ctx)}. ${oneOf(state)}`);
   }
   if (d.time === undefined) {
     if (state.range) {
-      const r = state.range;
-      const earliest = r.label === "earliest";
-      const inRange = earliest ? freeTimes(d.day, svc.minutes, ctx, 0, 24 * 60, ignore).slice(0, 3).map((time) => ({ day: d.day!, time })) : suggestions(d.day, svc.minutes, ctx, r.from, r.to, ignore);
+      const rg = state.range;
+      const earliest = rg.label === "earliest";
+      const inRange = earliest ? freeTimes(d.day, svc.minutes, ctx, 0, 24 * 60, ignore, need).slice(0, 3).map((time) => ({ day: d.day!, time })) : suggestions(d.day, svc.minutes, ctx, rg.from, rg.to, ignore, need);
       state.range = undefined;
       if (inRange.length) {
         state.offered = inRange;
         set(state, "pickAlt");
-        const label = earliest ? "The earliest I have" : `${r.label.startsWith("after") ? `After ${spokenTime(r.from)}` : r.label.startsWith("before") ? `Before ${spokenTime(r.to)}` : r.label.replace(/^./, (c) => c.toUpperCase())} ${onDay(d.day, ctx)}, I have`;
-        return say(earliest ? `${label} ${onDay(d.day, ctx)} is ${offerText(inRange, ctx).replace(` ${onDay(d.day, ctx)}`, "")}. Which would you like?` : `${label} ${offerText(inRange, ctx).replace(` ${onDay(d.day, ctx)}`, "")}. Which would you like?`);
+        const label = earliest ? "The earliest I have" : `${rg.label.startsWith("after") ? `After ${spokenTime(rg.from)}` : rg.label.startsWith("before") ? `Before ${spokenTime(rg.to)}` : cap(rg.label)} ${onDay(d.day, ctx)}, I have`;
+        const times = offerText(inRange, ctx).replace(` ${onDay(d.day, ctx)}`, "");
+        const ask = inRange.length === 1 ? "Would that work?" : "Which would you like?";
+        return say(earliest ? `${label} ${onDay(d.day, ctx)} is ${times}. ${ask}` : `${label} ${times}. ${ask}`);
       }
-      const alts = alternatives(d.day, r.from, svc.minutes, ctx, ignore);
+      const alts = alternatives(d.day, rg.from, svc.minutes, ctx, ignore, 3, need);
       if (alts.length) {
         state.offered = alts;
         set(state, "pickAlt");
-        return say(`Sorry, nothing's free ${r.label.startsWith("after") || r.label.startsWith("before") ? "then" : r.label} ${onDay(d.day, ctx)}. I could do ${offerText(alts, ctx)}. ${state.offered.length === 1 ? "Would that work?" : "Would one of those work?"}`);
+        return say(`Sorry, nothing's free ${rg.label.startsWith("after") || rg.label.startsWith("before") ? "then" : rg.label} ${onDay(d.day, ctx)}. I could do ${offerText(alts, ctx)}. ${oneOf(state)}`);
       }
     }
-    const options = suggestions(d.day, svc.minutes, ctx, 0, 24 * 60, ignore);
+    const options = suggestions(d.day, svc.minutes, ctx, 0, 24 * 60, ignore, need);
     if (!options.length) {
-      const alts = alternatives(d.day, 9 * 60, svc.minutes, ctx, ignore);
+      const alts = alternatives(d.day, 9 * 60, svc.minutes, ctx, ignore, 3, need);
       const full = dayLabel(d.day, ctx);
       d.day = undefined;
       if (!alts.length) {
@@ -392,24 +657,32 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
       }
       state.offered = alts;
       set(state, "pickAlt");
-      return say(`Sorry, ${full === "today" ? "today" : full} is fully booked. The next free times are ${offerText(alts, ctx)}. ${state.offered.length === 1 ? "Would that work?" : "Would one of those work?"}`);
+      return say(`Sorry, ${full} is fully booked${need.staff ? ` for ${need.staff}` : ""}. The next free times are ${offerText(alts, ctx)}. ${oneOf(state)}`);
     }
     state.offered = options;
     set(state, "time");
-    return say(`What time works for you ${onDay(d.day, ctx)}? I have ${offerText(options, ctx).replace(` ${onDay(d.day, ctx)}`, "")} free.`);
+    return say(`${r.words.timeAsk} ${onDay(d.day, ctx)}? I have ${offerText(options, ctx).replace(` ${onDay(d.day, ctx)}`, "")} free.`);
   }
 
-  const problem = slotProblem(d.day, d.time, svc.minutes, ctx, ignore);
+  const problem = slotProblem(d.day, d.time, svc.minutes, ctx, ignore, need);
   if (problem) {
-    const asked = spokenTime(d.time);
-    const alts = alternatives(d.day, d.time, svc.minutes, ctx, ignore);
+    const asked = slotLabel(d.time, ctx);
+    const alts = alternatives(d.day, d.time, svc.minutes, ctx, ignore, 3, need);
+    const taken =
+      r.scheduling.type === "covers"
+        ? `Sorry, we don't have a table for ${d.party} at ${asked} ${onDay(d.day, ctx)}.`
+        : r.scheduling.type === "windows"
+          ? `Sorry, the ${asked} window ${onDay(d.day, ctx)} is fully booked.`
+          : need.staff
+            ? `Sorry, ${need.staff} is already booked at ${asked} ${onDay(d.day, ctx)}.`
+            : `Sorry, ${asked} ${onDay(d.day, ctx)} is already taken.`;
     const why =
       problem === "taken"
-        ? `Sorry, ${asked} ${onDay(d.day, ctx)} is already taken.`
+        ? taken
         : problem === "beforeOpen"
           ? `Sorry, we open at ${spokenTime(hours.open)} ${onDay(d.day, ctx)}.`
           : problem === "afterClose"
-            ? `Sorry, we close at ${spokenTime(hours.close)} ${onDay(d.day, ctx)}, so the latest ${withArticle(svc.name)} can start is ${spokenTime(hours.close - svc.minutes)}.`
+            ? `Sorry, we close at ${spokenTime(hours.close)} ${onDay(d.day, ctx)}, so ${r.words.lastStart.replace("{service}", withArticle(svc.name)).replace("{time}", spokenTime(hours.close - svc.minutes))}.`
             : problem === "past"
               ? `Sorry, ${asked} today has already passed.`
               : problem === "notice"
@@ -428,20 +701,28 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
     }
     state.offered = alts;
     set(state, "pickAlt");
-    return say(`${why} I have ${offerText(alts, ctx)}. ${state.offered.length === 1 ? "Would that work?" : "Would one of those work?"}`);
+    return say(`${why} I have ${offerText(alts, ctx)}. ${oneOf(state)}`);
   }
 
   if (state.mode === "reschedule") {
     const b = state.target ? bookingFor(state.target.ref, ctx) : undefined;
     set(state, "confirm");
-    return say(`So I'll move your ${svc.name.toLowerCase()} from ${b ? bookingWhen(b, ctx) : "its current time"} to ${spokenWhen(d.day, d.time, today(ctx))}. Shall I go ahead?`);
+    return say(`So I'll move your ${b ? bookingLabel(b) : svc.name.toLowerCase()} from ${b ? bookingWhen(b, ctx) : "its current time"} to ${whenPhrase(d.day, d.time, ctx)}. Shall I go ahead?`);
   }
 
+  const after = r.choices.filter((c) => c.when === "after");
+  for (const c of after) {
+    if (!d.extras?.[c.key]) {
+      state.choiceKey = c.key;
+      set(state, "choice");
+      return say(`Great, ${whenPhrase(d.day, d.time, ctx)} is free. ${c.prompt}`);
+    }
+  }
   if (!d.name) {
     if (state.caller.name) d.name = state.caller.name;
     else {
       set(state, "name");
-      return say(`Great, ${spokenWhen(d.day, d.time, today(ctx))} is free. Can I take your name, please?`);
+      return say(after.length ? "Lovely. Can I take your name, please?" : `Great, ${whenPhrase(d.day, d.time, ctx)} is free. Can I take your name, please?`);
     }
   }
   if (!d.phone) {
@@ -455,20 +736,33 @@ function advance(state: DeskState, ctx: DeskContext, lead = ""): Out {
     }
   }
   set(state, "confirm");
-  return say(
-    `So that's ${withArticle(svc.name)}, ${svc.minutes} minutes, at ${spokenWhen(d.day, d.time, today(ctx))}, for ${d.name}, and I'll text ${formatPhone(d.phone)}. Shall I book it?`,
-  );
+  return say(`So that's ${summaryOf(state, svc, ctx)}, for ${d.name}, and I'll text ${formatPhone(d.phone)}. Shall I book it?`);
 }
 
 /** Put what the caller said into the booking being made. Returns the fields that changed. */
 function applyFound(state: DeskState, f: Found, ctx: DeskContext, opts: { allowService: boolean }) {
   const d = state.draft;
+  const r = rulesOf(ctx);
   const changed: string[] = [];
   if (f.service && opts.allowService && f.service.id !== d.serviceId) {
     if (d.serviceId) changed.push("service");
     d.serviceId = f.service.id;
     d.serviceName = f.service.name;
   }
+  if (f.party && f.party !== d.party) {
+    if (d.party) changed.push("party");
+    d.party = f.party;
+  }
+  if (f.address && f.address !== d.address) {
+    if (d.address) changed.push("address");
+    d.address = f.address;
+  }
+  for (const [k, v] of Object.entries(f.choices)) {
+    if (d.extras?.[k] === v) continue;
+    if (d.extras?.[k]) changed.push(k);
+    d.extras = { ...d.extras, [k]: v };
+  }
+  if (f.urgent && r.urgent && !d.extras?.priority) d.extras = { ...d.extras, priority: r.urgent.label };
   if (f.day && f.day !== d.day) {
     if (d.day) changed.push("day");
     d.day = f.day;
@@ -489,6 +783,8 @@ function applyFound(state: DeskState, f: Found, ctx: DeskContext, opts: { allowS
       if (d.time !== undefined) changed.push("time");
       d.time = undefined;
       state.range = { from: f.time.from, to: f.time.to, label: f.time.label };
+      // "The afternoon" while choosing between times offered on one day means that day.
+      if (!f.day && !d.day && state.offered.length && new Set(state.offered.map((o) => o.day)).size === 1) d.day = state.offered[0].day;
     }
   }
   if (f.name && f.name !== d.name) {
@@ -515,7 +811,7 @@ function pickOffered(text: string, state: DeskState): Slot | null {
 }
 
 function hasBookingDetail(f: Found) {
-  return !!(f.service || f.day || f.time);
+  return !!(f.service || f.day || f.time || f.party);
 }
 
 async function sideQuestion(text: string, state: DeskState, ctx: DeskContext): Promise<{ answer: string; events: DeskEvent[]; known: boolean }> {
@@ -529,7 +825,8 @@ async function sideQuestion(text: string, state: DeskState, ctx: DeskContext): P
 function startCallback(state: DeskState, ctx: DeskContext, text: string, lead: string): Out {
   state.mode = "callback";
   state.callback = { name: state.caller.name ?? state.draft.name, phone: state.caller.phone ?? state.draft.phone };
-  const r = /\b(about|regarding|concerning|because)\b/i.test(text) ? reasonFrom(text) : undefined;
+  const r = /\b(about|regarding|concerning|because)\b/i.test(text) ? reasonFrom(text) : state.note;
+  state.note = undefined;
   if (r) state.callback.reason = r;
   return continueCallback(state, ctx, lead);
 }
@@ -554,7 +851,7 @@ function continueCallback(state: DeskState, ctx: DeskContext, lead = ""): Out {
     return say("And what would you like to talk to them about?");
   }
   const open = nextOpening(ctx);
-  const when = open ? `The clinic is closed right now, so they'll call you after we open at ${spokenWhen(open.day, open.time, today(ctx))}.` : "They'll call you as soon as they're free.";
+  const when = open ? `${cap(rulesOf(ctx).words.place)} is closed right now, so they'll call you after we open at ${spokenWhen(open.day, open.time, today(ctx))}.` : "They'll call you as soon as they're free.";
   const events: DeskEvent[] = [{ type: "callback.requested", name: c.name, phone: c.phone, reason: c.reason }];
   state.caller.name = c.name;
   state.caller.phone = c.phone;
@@ -618,12 +915,13 @@ function verify(state: DeskState, f: Found, ctx: DeskContext, lead = ""): Out {
   state.caller.name = state.caller.name ?? b.name;
   state.caller.phone = state.caller.phone ?? b.phone;
   const svc = ctx.services.find((s) => s.name === b.serviceName);
-  const intro = `Thanks, ${firstName(b.name)}. I can see your ${b.serviceName.toLowerCase()} at ${bookingWhen(b, ctx)}.`;
+  const intro = `Thanks, ${firstName(b.name)}. I can see your ${bookingLabel(b)} ${bookingAt(b, ctx)}.`;
   if (state.mode === "cancel") {
     set(state, "cancelConfirm");
     return { reply: `${lead} ${intro} Would you like me to cancel it?`.trim(), events: [] };
   }
-  state.draft = { ...state.draft, serviceId: svc?.id, serviceName: b.serviceName, name: b.name, phone: b.phone };
+  const { address, ...extras } = b.details ?? {};
+  state.draft = { ...state.draft, serviceId: svc?.id, serviceName: b.serviceName, name: b.name, phone: b.phone, party: b.partySize ?? undefined, address, extras };
   if (state.draft.day || state.range) return advance(state, ctx, `${lead} ${intro}`.trim());
   set(state, "date");
   return { reply: `${lead} ${intro} What day would you like to move it to?`.trim(), events: [] };
@@ -638,7 +936,7 @@ function miss(state: DeskState, ctx: DeskContext): Out {
     return { reply: "I'm sorry, I'm having trouble understanding. Would you like someone from the team to call you back?", events: [] };
   }
   if (state.mode === "idle" && (state.awaiting === null || state.awaiting === "anythingElse")) {
-    return { reply: "Sorry, I didn't quite catch that. I can book, move or cancel an appointment, answer questions about the clinic, or take a message. What would you like to do?", events: [] };
+    return { reply: `Sorry, I didn't quite catch that. I can ${rulesOf(ctx).words.canDo}. What would you like to do?`, events: [] };
   }
   return { reply: `Sorry, I didn't quite catch that. ${prompt(state.awaiting, state, ctx, true)}`, events: [] };
 }
@@ -661,11 +959,22 @@ export function greetingFor(ctx: DeskContext, custom?: string | null) {
  */
 export async function step(prev: DeskState, utterance: string, ctx: DeskContext): Promise<StepResult> {
   const state: DeskState = structuredClone(prev);
+  const r = rulesOf(ctx);
   const text = utterance.trim().slice(0, 500);
   if (state.ended) return finish(state, "This call has ended.", [], "ended");
   if (!text) {
     const m = miss(state, ctx);
     return finish(state, m.reply.replace("Sorry, I didn't quite catch that.", "Sorry, I didn't hear anything."), [], "silence");
+  }
+
+  // Safety first: some words get advice straight away, whatever else is going on.
+  for (const s of r.safety ?? []) {
+    if (new RegExp(s.pattern).test(normalize(text))) {
+      if (!state.topics.includes("Safety")) state.topics.push("Safety");
+      state.mode = "idle";
+      set(state, "anythingElse");
+      return finish(state, `${s.text} Once you're safe, I can book a technician or take a message. Is there anything else I can help with?`, [{ type: "question.answered", topic: "Safety", question: text }], "safety");
+    }
   }
 
   const intent = detectIntent(text);
@@ -699,8 +1008,14 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
     (bookingLike && hasBookingDetail(f) && !asksForDetail(text)) ||
     (state.awaiting === "name" && !!f.name) ||
     ((state.awaiting === "phone" || state.awaiting === "lookupPhone" || state.awaiting === "verify") && !!f.phone) ||
-    (state.awaiting === "ref" && !!f.ref);
-  if (intent === "question" && !slotAnswer) {
+    (state.awaiting === "ref" && !!f.ref) ||
+    (state.awaiting === "reason" && state.mode === "callback") ||
+    (state.awaiting === "party" && !!f.party) ||
+    (state.awaiting === "address" && !!f.address) ||
+    (state.awaiting === "choice" && !!state.choiceKey && !!f.choices[state.choiceKey]);
+  // "Can someone come on Monday for a leaking tap?" is a booking, not a question.
+  const askingToBook = intent === "question" && !inFlow && !!f.service && !!(f.day || f.time) && !asksForDetail(text) && !PRICE.test(normalize(text)) && !HOURS.test(normalize(text));
+  if (intent === "question" && !slotAnswer && !askingToBook) {
     const q = await sideQuestion(text, state, ctx);
     if (!q.known) {
       state.resume = state.awaiting;
@@ -715,11 +1030,11 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
       return out({ reply: o.reply, events: q.events });
     }
     if (inFlow && state.awaiting) {
-      const back = state.awaiting === "pickAlt" || state.awaiting === "time" ? prompt(state.awaiting, state, ctx) : prompt(state.awaiting, state, ctx);
+      const back = prompt(state.awaiting, state, ctx);
       return out({ reply: `${q.answer} Now, ${back.charAt(0).toLowerCase()}${back.slice(1)}`, events: q.events });
     }
     const svc = findService(text, ctx.services);
-    if (svc && PRICE.test(normalize(text))) {
+    if (svc && PRICE.test(normalize(text)) && ctx.services.length > 1) {
       state.draft = { serviceId: svc.id, serviceName: svc.name };
       set(state, "offerBook");
       return out({ reply: `${q.answer} Would you like me to book one for you?`, events: q.events });
@@ -748,8 +1063,8 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
     case "change": {
       const changed = applyFound(state, f, ctx, { allowService: state.mode === "booking" });
       const t = normalize(text);
-      if (changed.length || hasBookingDetail(f) || f.name || f.phone) return out(advance(state, ctx, "Okay."), "change");
-      if (/\b(time)\b/.test(t)) {
+      if (changed.length || hasBookingDetail(f) || f.name || f.phone || f.address) return out(advance(state, ctx, "Okay."), "change");
+      if (/\b(time|window)\b/.test(t)) {
         state.draft.time = undefined;
         return out(advance(state, ctx, "Sure."), "change");
       }
@@ -758,9 +1073,25 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
         state.draft.time = undefined;
         return out(advance(state, ctx, "Sure."), "change");
       }
-      if (/\b(service|treatment|appointment type|type)\b/.test(t) && state.mode === "booking") {
+      if (/\b(service|treatment|appointment type|type|job)\b/.test(t) && state.mode === "booking" && ctx.services.length > 1) {
         state.draft.serviceId = undefined;
         return out(advance(state, ctx, "Sure."), "change");
+      }
+      if (r.party && /\b(people|guests|party|number of)\b/.test(t)) {
+        state.draft.party = undefined;
+        return out(advance(state, ctx, "Sure."), "change");
+      }
+      if (r.address && /\b(address|street)\b/.test(t)) {
+        state.draft.address = undefined;
+        return out(advance(state, ctx, "Sure."), "change");
+      }
+      for (const c of r.choices) {
+        if (new RegExp(`\\b(${c.label.toLowerCase()}|${c.key})\\b`).test(t)) {
+          const extras = { ...state.draft.extras };
+          delete extras[c.key];
+          state.draft.extras = extras;
+          return out(advance(state, ctx, "Sure."), "change");
+        }
       }
       if (/\b(name)\b/.test(t)) {
         state.draft.name = undefined;
@@ -780,6 +1111,9 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
     case "time":
     case "date":
     case "service":
+    case "party":
+    case "address":
+    case "choice":
     case "name":
     case "phone": {
       if (state.mode === "callback") break;
@@ -792,7 +1126,7 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
           state.draft.serviceId = svc.id;
           state.draft.serviceName = svc.name;
           state.misses = 0;
-          return out(advance(state, ctx, `${withArticle(svc.name).replace(/^./, (c) => c.toUpperCase())}, great.`), "pick");
+          return out(advance(state, ctx, `${cap(withArticle(svc.name))}, great.`), "pick");
         }
       }
       if (state.awaiting === "pickAlt" || state.awaiting === "time") {
@@ -804,10 +1138,12 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
           return out(advance(state, ctx), "pick");
         }
         const t = normalize(text);
+        const windows = r.scheduling.type === "windows";
         if (state.awaiting === "pickAlt" && /\b(later|anything later|something later)\b/.test(t) && state.offered.length) {
           const last = state.offered[state.offered.length - 1];
           state.draft.day = last.day;
-          state.range = { from: last.time + 30, to: 24 * 60, label: `after ${last.time + 30}` };
+          const from = last.time + (windows ? 60 : r.step);
+          state.range = { from, to: 24 * 60, label: `after ${from}` };
           return out(advance(state, ctx), "later");
         }
         if (state.awaiting === "pickAlt" && /\b(earlier|anything earlier|something earlier)\b/.test(t) && state.offered.length) {
@@ -829,7 +1165,14 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
         }
       }
       const before = JSON.stringify(state.draft);
+      const offeredBefore = state.offered;
       const changed = applyFound(state, f, ctx, { allowService: state.mode === "booking" });
+      // A detail like a seating preference given while choosing between offered times keeps those times.
+      if (state.awaiting === "pickAlt" && offeredBefore.length && !f.day && !f.time && !f.party && !f.service && JSON.stringify(state.draft) !== before) {
+        state.offered = offeredBefore;
+        state.misses = 0;
+        return out({ reply: `Noted. ${prompt("pickAlt", state, ctx)}`, events: [] }, "details");
+      }
       if (state.awaiting === "phone" && !f.phone && /\d/.test(text)) {
         return out({ reply: "Sorry, I didn't get the whole number. Could you say it again, digit by digit?", events: [] });
       }
@@ -837,7 +1180,7 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
         state.misses = 0;
         return out(advance(state, ctx, changed.length ? "No problem." : ""), intent === "unknown" ? "details" : intent);
       }
-      if (intent === "book" || intent === "yes") return out(advance(state, ctx), intent);
+      if ((intent === "book" || intent === "yes") && state.awaiting !== "choice" && state.awaiting !== "party" && state.awaiting !== "address") return out(advance(state, ctx), intent);
       if (intent === "cancel" || intent === "reschedule" || intent === "human") break;
       return out(miss(state, ctx));
     }
@@ -910,6 +1253,7 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
       }
       if (yn === "no") {
         state.misses = 0;
+        state.note = undefined;
         const resume = state.resume;
         state.resume = undefined;
         if (resume && state.mode !== "idle" && resume !== "callbackOffer") {
@@ -974,18 +1318,19 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
       return out(startLookup(state, "reschedule", f, ctx, "Sure."));
     case "human": {
       const open = nextOpening(ctx);
-      return out(startCallback(state, ctx, text, open ? "Of course. The clinic is closed right now, so I'll take a message for the team." : "Of course. The team is with patients right now, so I'll take a message and have someone call you back."));
+      return out(startCallback(state, ctx, text, open ? `Of course. ${cap(r.words.place)} is closed right now, so I'll take a message for the team.` : `Of course. ${r.words.team}, so I'll take a message and have someone call you back.`));
     }
     case "book":
     default: {
-      if (intent === "book" || hasBookingDetail(f)) {
+      if (intent === "book" || hasBookingDetail(f) || (f.urgent && !!r.urgent)) {
         state.mode = "booking";
         state.draft = { name: state.caller.name, phone: state.caller.phone };
         state.target = undefined;
         state.offered = [];
         state.range = undefined;
+        state.said = [];
         applyFound(state, f, ctx, { allowService: true });
-        const lead = f.service || f.day || f.time ? "" : "Sure, I can help you book.";
+        const lead = f.service || f.day || f.time || f.party || f.urgent ? "" : "Sure, I can help you book.";
         return out(advance(state, ctx, lead), "book");
       }
       if (intent === "greeting") {
@@ -1001,8 +1346,8 @@ export async function step(prev: DeskState, utterance: string, ctx: DeskContext)
         const reply = /\bhow are you|how's it going|how is it going|how's your day|how is your day\b/.test(t)
           ? "I'm doing well, thanks for asking! How can I help you today?"
           : /\bjoke\b/.test(t)
-            ? "Why did the physio bring a ladder? To help with your step-ups! Now, how can I help you today?"
-            : `I'm the virtual front desk for ${ctx.businessName}. I can book, move or cancel appointments, answer questions, or take a message for the team. How can I help?`;
+            ? r.words.joke
+            : `I'm the virtual front desk for ${ctx.businessName}. I can ${r.words.canDo}. How can I help?`;
         set(state, null);
         return out({ reply, events: [] });
       }
@@ -1038,23 +1383,36 @@ function lookupByPhone(state: DeskState, phone: string, ctx: DeskContext): Out {
   return { reply: `Thanks. I've found ${matches.length > 1 ? "a few bookings" : "a booking"} for that number. ${prompt("lookupName", state, ctx)}`, events: [] };
 }
 
+/** The details saved with a booking: the address, choices and priority. */
+function detailsOf(d: DeskState["draft"]) {
+  const details: Record<string, string> = { ...(d.extras ?? {}) };
+  if (d.address) details.address = d.address;
+  return details;
+}
+
 function book(state: DeskState, ctx: DeskContext): Out {
+  const r = rulesOf(ctx);
   const d = state.draft;
   const svc = service(ctx, d.serviceId);
   if (!svc || !d.day || d.time === undefined || !d.name || !d.phone) return advance(state, ctx);
-  if (slotProblem(d.day, d.time, svc.minutes, ctx)) return advance(state, ctx, "Oh, I'm sorry, that time has just been taken.");
+  const need = needOf(state, ctx);
+  if (slotProblem(d.day, d.time, svc.minutes, ctx, undefined, need)) return advance(state, ctx, "Oh, I'm sorry, that time has just been taken.");
   const start = zonedToUtc(d.day, d.time, ctx.tz);
   const end = new Date(start.getTime() + svc.minutes * 60_000);
   const ref = makeRef(ctx);
-  const when = spokenWhen(d.day, d.time, today(ctx));
+  const details = detailsOf(d);
+  const staff = assignStaff(start, end, need, ctx.bookings, r);
+  const slot = staffSlot(r);
+  if (staff && slot) details[slot.key] = staff;
+  const when = whenPhrase(d.day, d.time, ctx);
   state.mode = "idle";
   state.caller = { name: d.name, phone: d.phone };
-  state.draft = { ...d };
+  state.draft = { ...d, extras: { ...d.extras, ...(staff && slot ? { [slot.key]: staff } : {}) } };
   state.offered = [];
   set(state, "anythingElse");
   return {
-    reply: `You're all booked for ${when}. Your reference is ${ref}. I'll text a confirmation to ${formatPhone(d.phone)}. Is there anything else I can help with?`,
-    events: [{ type: "booking.created", ref, serviceId: svc.id, serviceName: svc.name, start, end, name: d.name, phone: d.phone }],
+    reply: `You're all booked${staff ? ` with ${staff}` : ""} for ${when}. Your reference is ${ref}. I'll text a confirmation to ${formatPhone(d.phone)}. Is there anything else I can help with?`,
+    events: [{ type: "booking.created", ref, serviceId: svc.id, serviceName: svc.name, start, end, name: d.name, phone: d.phone, ...(d.party ? { partySize: d.party } : {}), ...(Object.keys(details).length ? { details } : {}) }],
   };
 }
 
@@ -1063,15 +1421,17 @@ function moveBooking(state: DeskState, ctx: DeskContext): Out {
   const b = state.target ? bookingFor(state.target.ref, ctx) : undefined;
   const svc = service(ctx, d.serviceId) ?? ctx.services.find((s) => s.name === b?.serviceName);
   if (!b || !svc || !d.day || d.time === undefined) return advance(state, ctx);
-  if (slotProblem(d.day, d.time, svc.minutes, ctx, b.ref)) return advance(state, ctx, "Oh, I'm sorry, that time has just been taken.");
+  const need = needOf(state, ctx);
+  if (slotProblem(d.day, d.time, svc.minutes, ctx, b.ref, need)) return advance(state, ctx, "Oh, I'm sorry, that time has just been taken.");
   const start = zonedToUtc(d.day, d.time, ctx.tz);
   const end = new Date(start.getTime() + svc.minutes * 60_000);
+  const details = detailsOf(d);
   state.mode = "idle";
   state.target = undefined;
   set(state, "anythingElse");
   return {
-    reply: `All done. Your ${svc.name.toLowerCase()} is now at ${spokenWhen(d.day, d.time, today(ctx))}, and your reference stays ${b.ref}. I'll text you the new time. Is there anything else I can help with?`,
-    events: [{ type: "booking.rescheduled", ref: b.ref, serviceName: b.serviceName, start, end, name: b.name, phone: b.phone, previousStart: b.start }],
+    reply: `All done. Your ${bookingLabel(b)} is now ${atWhen(d.day, d.time, ctx)}, and your reference stays ${b.ref}. I'll text you the new time. Is there anything else I can help with?`,
+    events: [{ type: "booking.rescheduled", ref: b.ref, serviceName: b.serviceName, start, end, name: b.name, phone: b.phone, previousStart: b.start, ...(Object.keys(details).length ? { details } : {}) }],
   };
 }
 
@@ -1082,27 +1442,30 @@ function cancelBooking(state: DeskState, ctx: DeskContext): Out {
     set(state, "anythingElse");
     return { reply: "Sorry, I couldn't find that booking any more. Is there anything else I can help with?", events: [] };
   }
-  const late = b.start.getTime() - ctx.now.getTime() < 24 * 3_600_000;
+  const late = rulesOf(ctx).words.lateCancel;
+  const isLate = !!late && b.start.getTime() - ctx.now.getTime() < late.hours * 3_600_000;
   const svc = ctx.services.find((s) => s.name === b.serviceName);
+  const { address, ...extras } = b.details ?? {};
   state.mode = "idle";
   state.target = undefined;
-  state.draft = svc ? { serviceId: svc.id, serviceName: svc.name, name: b.name, phone: b.phone } : {};
+  state.draft = svc ? { serviceId: svc.id, serviceName: svc.name, name: b.name, phone: b.phone, party: b.partySize ?? undefined, address, extras } : {};
   set(state, svc ? "offerBook" : "anythingElse");
   return {
-    reply: `Done. Your ${b.serviceName.toLowerCase()} at ${bookingWhen(b, ctx)} is cancelled.${late ? " As it was less than 24 hours away, a late cancellation fee of half the session price may apply." : ""} ${svc ? "Would you like to book another time instead?" : "Is there anything else I can help with?"}`,
-    events: [{ type: "booking.cancelled", ref: b.ref, serviceName: b.serviceName, start: b.start, name: b.name, phone: b.phone }],
+    reply: `Done. Your ${bookingLabel(b)} ${bookingAt(b, ctx)} is cancelled.${isLate && late ? ` ${late.text}` : ""} ${svc ? "Would you like to book another time instead?" : "Is there anything else I can help with?"}`,
+    events: [{ type: "booking.cancelled", ref: b.ref, serviceName: b.serviceName, start: b.start, name: b.name, phone: b.phone, ...(b.partySize ? { partySize: b.partySize } : {}) }],
   };
 }
 
 /** Apply a turn's events to a list of bookings (used by tests, the demo data and the call store). */
 export function applyEvents(bookings: ExistingBooking[], events: DeskEvent[]) {
   for (const e of events) {
-    if (e.type === "booking.created") bookings.push({ ref: e.ref, serviceName: e.serviceName, start: e.start, end: e.end, name: e.name, phone: e.phone, status: "Confirmed" });
+    if (e.type === "booking.created") bookings.push({ ref: e.ref, serviceName: e.serviceName, start: e.start, end: e.end, name: e.name, phone: e.phone, status: "Confirmed", partySize: e.partySize ?? null, details: e.details ?? {} });
     if (e.type === "booking.rescheduled") {
       const b = bookings.find((x) => x.ref === e.ref);
       if (b) {
         b.start = e.start;
         b.end = e.end;
+        if (e.details) b.details = e.details;
       }
     }
     if (e.type === "booking.cancelled") {

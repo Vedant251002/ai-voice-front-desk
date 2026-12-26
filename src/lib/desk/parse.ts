@@ -2,7 +2,7 @@
 // day, the time, a name, a phone number and a booking reference. Works on
 // speech-to-text output, so it accepts numbers written as digits or words.
 import { addDays, dayString, weekdayOf } from "./time";
-import type { ServiceInfo } from "./types";
+import type { ChoiceSlot, ServiceInfo } from "./types";
 
 /** Lower case, plain apostrophes, "p.m." → "pm", single spaces. */
 export function normalize(text: string) {
@@ -296,8 +296,11 @@ const NOT_NAME = new Set(
     "who can could would will do does have has there that this cancel move change reschedule actually instead please thanks thank hello hi hey bye " +
     "need want like wanted gonna call speak talk human person someone somebody correct right wrong fine perfect lovely fantastic awesome cool " +
     "first second third last one two three four five six seven eight nine ten nothing anything something calling ringing also so well oh " +
-    "sports dry needling follow up session online video consult assessment insurance parking price cost open closed yours mine his her their " +
-    "under really very too much more less available busy hold wait sec second minute moment problem issue question quick confirm booked"
+    "sports dry needling follow up session online video consult assessment insurance parking open closed yours mine his her their " +
+    "under really very too much more less available busy hold wait sec second minute moment problem issue question quick confirm booked " +
+    "table reservation people guests dinner lunch brunch haircut cut colour color highlights manicure facial plumber electrician handyman leak leaking " +
+    "tap toilet street avenue road emergency urgent video office consultation tax return window bar dining room counter anyone any preference " +
+    "in-person zoom online"
   ).split(" "),
 );
 
@@ -353,4 +356,124 @@ export function firstName(name?: string | null) {
 /** Text that is only a weekday, used to tell dates from the start of a sentence. */
 export function isOnlyDate(text: string, today: string) {
   return !!parseDate(text, today) && normalize(text).split(" ").length <= 3;
+}
+
+// ---------------------------------------------------------------- party size (restaurants)
+
+const PARTY_NOUN = "(?:people|persons|person|guests|adults|of us|pax|diners|ppl|covers)";
+
+/**
+ * How many guests a table is for: "a table for 4", "six people", "party of 8",
+ * "2 adults and 2 kids", "just me", "me and my wife". A bare number counts
+ * when the desk has just asked (`asked`). Returns the number and the text
+ * without it, so the number isn't read as a time.
+ */
+export function partyIn(text: string, asked = false): { n: number; rest: string } | null {
+  const t = numberWordsToDigits(normalize(text)).replace(/[,]/g, " ").replace(/\s+/g, " ");
+  const hit = (m: RegExpExecArray | null, n: number) => (m && n > 0 && n <= 99 ? { n, rest: `${t.slice(0, m.index)} ${t.slice(m.index + m[0].length)}`.trim() } : null);
+  let m = /\b(\d{1,2})\s*(?:adults?|grown ups|grownups)\s*(?:and|plus|&)\s*(\d{1,2})\s*(?:kids|children|child|kid|babies|baby|toddlers?)\b/.exec(t);
+  if (m) return hit(m, Number(m[1]) + Number(m[2]));
+  m = /\b(?:table|reservation|booking|res|seats?|dinner|lunch|brunch|room)\s+for\s+(\d{1,2})\b(?!\s*(?:am|pm|:\d|oclock|o'clock))/.exec(t);
+  if (m) return hit(m, Number(m[1]));
+  m = /\bparty of\s+(\d{1,2})\b/.exec(t);
+  if (m) return hit(m, Number(m[1]));
+  m = new RegExp(`\\b(\\d{1,2})\\s*${PARTY_NOUN}\\b`).exec(t);
+  if (m) return hit(m, Number(m[1]));
+  m = /\b(?:just (?:me|myself)|only me|by myself|on my own|table for one|solo)\b/.exec(t);
+  if (m) return hit(m, 1);
+  m = /\b(?:me and my \w+|my (?:wife|husband|partner|girlfriend|boyfriend|friend) and (?:me|i)|the 2 of us|a couple|couple of us)\b/.exec(t);
+  if (m) return hit(m, 2);
+  m = /\b(?:we are|we're|we'll be|we will be|there(?:'ll| will) be|there are|there's)\s+(\d{1,2})\b(?!\s*(?:am|pm|:\d|oclock))/.exec(t);
+  if (m) return hit(m, Number(m[1]));
+  if (asked) {
+    m = /\bfor\s+(\d{1,2})\b(?!\s*(?:am|pm|:\d|oclock))/.exec(t);
+    if (m) return hit(m, Number(m[1]));
+    const nums = t.match(/\b\d{1,2}\b/g);
+    if (nums && nums.length === 1 && !/\d{3,}|:\d/.test(t) && !/\b(at|around|about|am|pm|oclock|tonight|tomorrow|today|morning|afternoon|evening)\b/.test(t)) {
+      m = /\b(\d{1,2})\b/.exec(t);
+      return hit(m, Number(nums[0]));
+    }
+  }
+  return null;
+}
+
+/** "for 4" with no other word, which may be a party size or a time. */
+export function loosePartyIn(text: string): { n: number; rest: string } | null {
+  const t = numberWordsToDigits(normalize(text));
+  const m = /\bfor\s+(\d{1,2})\b(?!\s*(?:am|pm|:\d|oclock|minutes|mins|hours|weeks|days))/.exec(t);
+  if (!m) return null;
+  return { n: Number(m[1]), rest: `${t.slice(0, m.index)} ${t.slice(m.index + m[0].length)}`.trim() };
+}
+
+// ---------------------------------------------------------------- addresses (home visits)
+
+const STREET = "street|st|avenue|ave|road|rd|drive|dr|boulevard|blvd|lane|ln|court|ct|crescent|cres|way|place|pl|terrace|parkway|pkwy|circle|cir|square|sq|trail|grove|gardens|gdns|close|row|heights|hill";
+const NOT_STREET_WORD = "(?!(?:at|on|in|for|and|or|to|tomorrow|today|tonight|am|pm|please|the morning|the afternoon)\\b)";
+
+function titleWords(s: string) {
+  return s
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => (/^\d/.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)))
+    .join(" ")
+    .replace(/\s+,/g, ",");
+}
+
+/**
+ * A street address: "42 Maple Avenue", "233 Queen Street East, unit 4".
+ * When the desk has just asked (`asked`), any reply with a house number and a
+ * street name counts. Returns the address and the text without it.
+ */
+export function addressIn(text: string, asked = false): { address: string; rest: string } | null {
+  const t = numberWordsToDigits(normalize(text)).replace(/\s*,\s*/g, " , ").replace(/\s+/g, " ");
+  const word = `${NOT_STREET_WORD}[a-z][a-z'.-]*`;
+  const re = new RegExp(
+    `\\b(?:(?:unit|apt|apartment|suite)\\s*#?\\s*\\w+\\s*,?\\s*)?\\d{1,5}[a-z]?\\s+(?:${word}\\s+){1,3}?(?:${STREET})\\b\\.?(?:\\s+(?:east|west|north|south|e|w|n|s)\\b)?(?:\\s*,?\\s*(?:unit|apt|apartment|suite)\\s*#?\\s*\\w+)?`,
+  );
+  const m = re.exec(t);
+  if (m) return { address: titleWords(m[0].replace(/\s*,\s*$/, "")), rest: `${t.slice(0, m.index)} ${t.slice(m.index + m[0].length)}`.trim() };
+  if (!asked) return null;
+  const cleaned = t
+    .replace(/^(?:(?:yes|yeah|sure|ok|okay|um|uh|so|it's|it is|its|the address is|address is|we're at|we are at|i'm at|i am at|i live at|we live at|at)\s+)+/, "")
+    .replace(/\s*(?:please|thanks|thank you)$/, "")
+    .replace(/[.]+$/, "")
+    .trim();
+  if (/^\d{1,5}[a-z]?\s+[a-z]/.test(cleaned) && cleaned.split(" ").length <= 8 && !/\d{6,}/.test(cleaned.replace(/\s/g, "")))
+    return { address: titleWords(cleaned.replace(/\s*,\s*$/, "")), rest: "" };
+  return null;
+}
+
+// ---------------------------------------------------------------- choices (stylist, seating, meeting type)
+
+function escapeRe(s: string) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Which option of a choice detail the caller names, e.g. a stylist "with
+ * Maya", "a window table", "by video". When the desk has just asked, "no
+ * preference" and similar give the slot's "any" value.
+ */
+export function choiceIn(text: string, slot: ChoiceSlot, asked: boolean, anyWords: string[]): string | null {
+  const t = ` ${normalize(text).replace(/[.,]/g, " ").replace(/\s+/g, " ")} `;
+  let best: { value: string; len: number } | null = null;
+  for (const o of slot.options) {
+    for (const k of [o.value, ...o.keywords]) {
+      const key = escapeRe(k.toLowerCase()).replace(/ /g, "\\s+");
+      const re = slot.cue && !asked ? new RegExp(`\\b(?:with|by|see|prefer|book with|booked with|ask for)\\s+${key}\\b`) : new RegExp(`(?:^|[^a-z])${key}(?:[^a-z]|$)`);
+      if (re.test(t) && (!best || k.length > best.len)) best = { value: o.value, len: k.length };
+    }
+  }
+  if (best) return best.value;
+  if (asked && slot.anyValue) {
+    const any = anyWords.some((w) => new RegExp(`(?:^|[^a-z])${escapeRe(w)}(?:[^a-z]|$)`).test(t));
+    if (any) return slot.anyValue;
+  }
+  return null;
+}
+
+/** Whether the caller's words make a visit urgent. */
+export function isUrgent(text: string, keywords: string[]) {
+  const t = ` ${normalize(text)} `;
+  return keywords.some((k) => new RegExp(`(?:^|[^a-z])${escapeRe(k)}(?:[^a-z]|$)`).test(t));
 }
